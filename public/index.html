@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>우주 슈팅 게임 - 기체별 고유 스킬 완벽 버전</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0; background: #0b0b0b;
+            display: flex; justify-content: center; align-items: center;
+            height: 100vh; color: white; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            flex-direction: column; overflow: hidden; touch-action: none;
+        }
+        #gameContainer { position: relative; width: 480px; height: 640px; box-shadow: 0 0 20px rgba(0, 255, 204, 0.3); }
+        canvas { border: 2px solid #00ffcc; background: #000000; display: block; }
+        #loginInputBox {
+            position: absolute; top: 235px; left: 100px; width: 280px; height: 40px;
+            background: #222; border: 2px solid #00ffcc; color: #00ffcc; font-size: 16px;
+            font-weight: bold; text-align: center; outline: none; z-index: 10; display: none;
+        }
+        #roomInputBox {
+            position: absolute; top: 270px; left: 80px; width: 320px; height: 45px;
+            background: #222; border: 2px solid #00ffcc; color: #00ffcc; font-size: 18px;
+            font-weight: bold; text-align: center; outline: none; z-index: 10; display: none;
+        }
+    </style>
+    <script src="/socket.io/socket.io.js"></script>
+</head>
+<body>
+    <div id="gameContainer">
+        <canvas id="gameCanvas" width="480" height="640"></canvas>
+        <input type="text" id="loginInputBox" placeholder="ID를 입력하세요" maxlength="15">
+        <input type="text" id="roomInputBox" placeholder="방 코드를 입력하세요" maxlength="12">
+    </div>
+
+    <script>
+        const socket = io();
+        const canvas = document.getElementById("gameCanvas");
+        const ctx = canvas.getContext("2d");
+        const loginInputBox = document.getElementById("loginInputBox");
+        const roomInputBox = document.getElementById("roomInputBox");
+
+        const STATE_LOGIN = 0;
+        const STATE_HOME = 1;
+        const STATE_MODE_SELECT = 2;       
+        const STATE_MULTI_SUB_SELECT = 3;  
+        const STATE_ROOM_ACTION = 4;       
+        const STATE_ROOM_INPUT = 5;        
+        const STATE_PLAYING = 6;
+        const STATE_BOSS_ROOM = 7; 
+        const STATE_QUIZ = 8;
+        const STATE_GAMEOVER = 9;
+        const STATE_PAUSE = 10;
+        let gameState = STATE_LOGIN;
+
+        let pendingGameMode = "normal"; 
+        let currentRoomCode = "";       
+
+        let currentUserId = "";
+        let otherPlayers = {};
+        let serverEnemies = [];
+
+        let player = {
+            x: canvas.width / 2, y: canvas.height - 100,
+            size: 40, speed: 5, hp: 100, maxHp: 100,
+            ammo: 30, maxAmmo: 30, upgradeLevel: 0,
+            bonusDamage: 0, selectedShip: 0, hasShield: false,
+            skillLockTimer: 0 // 스킬 시전 시 제자리 정지 타이머
+        };
+
+        let gold = 50000; 
+        let gems = 5000;
+        let rebirthCount = 0; 
+        const MAX_REBIRTH = 999; 
+        const MAX_UPGRADE = 50;
+
+        function getRebirthCost() { return 300 + (rebirthCount * 150); }
+
+        let isCheatActive = false;
+        let spaceTime = 0;
+
+        // 쿨타임 관리 변수들
+        let lastSkill1Time = 0;
+        let lastSkill2Time = 0;
+        let lastSkill3Time = 0;
+        let lastSkillVTime = 0;
+        const skillCooldownDuration = 3000; // 일반 상태 쿨타임 3초
+
+        let floatingMessage = "우주 슈팅 게임에 오신 것을 환영합니다!";
+        let messageTimer = Date.now() + 3000;
+
+        function showFloatingMessage(text, durationInSeconds) {
+            floatingMessage = text;
+            messageTimer = Date.now() + (durationInSeconds * 1000);
+        }
+
+        function saveUserData() {
+            if (!currentUserId) return;
+            let userData = {
+                gold, gems, rebirthCount,
+                selectedShip: player.selectedShip,
+                unlockedShips,
+                weaponData: weaponData.map(w => ({ isUnlocked: w.isUnlocked, isEquipped: w.isEquipped })),
+                upgradeData: upgradeData.map(u => ({ level: u.level })),
+                selectedWeaponIndex, isCheatActive
+            };
+            localStorage.setItem("space_game_user_" + currentUserId, JSON.stringify(userData));
+        }
+
+        function loadUserData() {
+            if (!currentUserId) return;
+            let saved = localStorage.getItem("space_game_user_" + currentUserId);
+            if (saved) {
+                let userData = JSON.parse(saved);
+                gold = userData.gold ?? 50000;
+                gems = userData.gems ?? 5000;
+                rebirthCount = userData.rebirthCount ?? 0;
+                player.selectedShip = userData.selectedShip ?? 0;
+                isCheatActive = userData.isCheatActive ?? false;
+
+                if (userData.unlockedShips) unlockedShips = userData.unlockedShips;
+                if (userData.weaponData) {
+                    userData.weaponData.forEach((w, idx) => {
+                        if (weaponData[idx]) {
+                            weaponData[idx].isUnlocked = w.isUnlocked;
+                            weaponData[idx].isEquipped = w.isEquipped;
+                        }
+                    });
+                }
+                if (userData.upgradeData) {
+                    userData.upgradeData.forEach((u, idx) => {
+                        if (upgradeData[idx]) upgradeData[idx].level = u.level;
+                    });
+                }
+                selectedWeaponIndex = userData.selectedWeaponIndex ?? 0;
+            } else {
+                gold = 50000; gems = 5000; rebirthCount = 0; player.selectedShip = 0; isCheatActive = false;
+                unlockedShips.fill(false); unlockedShips[0] = true;
+                weaponData.forEach(w => { w.isUnlocked = false; w.isEquipped = false; });
+                upgradeData.forEach(u => { u.level = 0; });
+                selectedWeaponIndex = 0;
+            }
+
+            if (isCheatActive) {
+                rebirthCount = MAX_REBIRTH;
+                unlockedShips.fill(true);
+                if (!shipData.includes(secretShip)) shipData.push(secretShip);
+                if (unlockedShips.length < shipData.length) unlockedShips.push(true);
+            }
+        }
+
+        const upgradeData = [
+            { id: "dmg", name: "💥 공격력 강화", level: 0, maxLevel: MAX_UPGRADE, cost: 50, costMultiplier: 1.3 },
+            { id: "hp",  name: "🛡️ 최대체력 강화", level: 0, maxLevel: MAX_UPGRADE, cost: 60, costMultiplier: 1.35 },
+            { id: "ammo",name: "🔋 탄창용량 강화", level: 0, maxLevel: MAX_UPGRADE, cost: 70, costMultiplier: 1.35 },
+            { id: "auto_reload", name: "⚡ 자동 탄창 충전", level: 0, maxLevel: MAX_UPGRADE, cost: 80, costMultiplier: 1.4 }
+        ];
+
+        // 1000개 기체 데이터 생성 (각 기체마다 고유하고 다양한 스킬 이름 조합 부여)
+        const shipData = [];
+        const skillPool1 = ["초광속 레이저", "플라즈마 폭격", "개틀링 연사", "썬더볼트", "파이어볼", "아이스 프리즈", "스팅어 미사일", "볼텍스 가드", "가이아 퀘이크", "헬파이어"];
+        const skillPool2 = ["포스 실드", "생명력 흡수", "중장갑 방어", "에너지 필드", "루미너스 가드", "네온 보호막", "제니스 버프", "오메가 회복", "임팩트 반사", "타임 가속"];
+        const skillPool3 = ["스핀 블레이드", "서브 캐논", "펄스 폭발", "중력자 탄환", "미사일 세이브", "스톰 레이저", "플레어 빔", "오라 버스트", "데스 레이저", "볼텍스 쇼크"];
+        const shipColors = ["#3264fa", "#e63232", "#32c832", "#f0c832", "#00bfff", "#9932cc", "#708090", "#ffd700", "#483d8b", "#ff4500"];
+
+        for (let i = 1; i <= 1000; i++) {
+            let s1 = skillPool1[(i - 1) % skillPool1.length];
+            let s2 = skillPool2[(i - 1) % skillPool2.length];
+            let s3 = skillPool3[(i - 1) % skillPool3.length];
+            shipData.push({
+                name: i === 1000 ? "👑 [1000번] 얼티밋 신화 기체" : `특수기체 Mk.${i}`,
+                cost: i === 1 ? 0 : i * 50,
+                skill1Name: s1, // Z 키
+                skill2Name: s2, // X 키
+                skill3Name: s3, // C 키
+                skillType: i,
+                color: shipColors[(i-1)%shipColors.length],
+                speed: 5 + (i % 3), 
+                extraDmg: i * 2
+            });
+        }
+
+        // 🌌 비밀 기체 (모든 능력 총동원 + V 키 추가 공격 스킬 2개)
+        const secretShip = {
+            name: "🌌 [비밀] 코스믹 네뷸라 비행기", 
+            cost: 0,
+            skill1Name: "전체 신화 포격 동시 난사 (Z)", 
+            skill2Name: "앱솔루트 코스믹 실드 (X)", 
+            skill3Name: "네뷸라 싱귤러티 폭발 (C)", 
+            extraSkill1: "초신성 슈퍼노바 스트라이크 (V)", 
+            extraSkill2: "차원 붕괴 블랙홀 소멸탄 (V2)", 
+            skillType: 9999, 
+            color: "cosmic", 
+            speed: 9, 
+            extraDmg: 9999
+        };
+
+        let unlockedShips = new Array(shipData.length).fill(false);
+        unlockedShips[0] = true;
+
+        const weaponData = [];
+        for (let i = 1; i <= 1000; i++) {
+            weaponData.push({
+                name: i === 1000 ? "👑 [1000번] 얼티밋 신화 무기" : `특수무기 #${i}`, 
+                skillName: `[무기스킬] 플라즈마 #${i}`,
+                skillType: i, color: "#00ffcc", gemCost: i * 2, bonusDmg: i * 3, bonusHp: i * 5,
+                isUnlocked: false, isEquipped: false
+            });
+        }
+        let selectedWeaponIndex = 0;
+
+        const rankData = [
+            { minScore: 0, name: "브론즈 1단계", color: "#cd7f32", gemReward: 50 },
+            { minScore: 200, name: "실버 1단계", color: "#c0c0c0", gemReward: 100 },
+            { minScore: 500, name: "골드 1단계", color: "#ffd700", gemReward: 200 }
+        ];
+
+        let score = 0, bullets = [], enemyProjectiles = [], bosses = [];
+        let shopScrollY = 0, weaponScrollY = 0, upgradeScrollY = 0, rankingScrollY = 0, currentTab = "ship";
+        let isPointerActive = false, lastShotTime = 0, shootDelay = 120;
+        let currentQuiz = null, userAnswer = "", autoReloadTimer = 0;
+
+        function updateInputElementsVisibility() {
+            if (gameState === STATE_LOGIN) {
+                loginInputBox.style.display = "block";
+                roomInputBox.style.display = "none";
+            } else if (gameState === STATE_ROOM_INPUT) {
+                loginInputBox.style.display = "none";
+                roomInputBox.style.display = "block";
+            } else {
+                loginInputBox.style.display = "none";
+                roomInputBox.style.display = "none";
+            }
+        }
+
+        socket.on('roomFull', () => { alert("방이 가득 찼습니다! (최대 6인)"); location.reload(); });
+        socket.on('playerMoved', (data) => { otherPlayers[data.id] = { x: data.x, y: data.y, selectedShip: data.selectedShip }; });
+        socket.on('disconnectPlayer', (id) => { delete otherPlayers[id]; });
+        socket.on('updateEnemies', (enemies) => { serverEnemies = enemies; });
+
+        // Z 스킬 (치트 시 쿨타임 없음, 시전 시 제자리 정지)
+        function triggerSkill1() {
+            let now = Date.now();
+            if (!isCheatActive && now - lastSkill1Time < skillCooldownDuration) {
+                showFloatingMessage("⏳ Z 스킬 쿨타임 중입니다!", 1);
+                return;
+            }
+            lastSkill1Time = now;
+
+            let isSecret = (player.selectedShip === shipData.length - 1) && (shipData[player.selectedShip].skillType === 9999);
+            let currentShip = shipData[player.selectedShip];
+            player.skillLockTimer = 36; // 0.6초간 이동 정지
+
+            if (isSecret) {
+                showFloatingMessage("🌌 [비밀] 올인원 신화 포격 (Z) 발동!", 1.5);
+                for (let angle = -90; angle <= 90; angle += 15) {
+                    let rad = angle * Math.PI / 180;
+                    bullets.push({ x: player.x, y: player.y, vx: Math.sin(rad)*7, vy: -12, damage: 8888, color: "#ff00ff" });
+                }
+            } else {
+                showFloatingMessage(`💥 [Z 스킬] ${currentShip.skill1Name} 발동! (정지)`, 1.5);
+                let pType = currentShip.skillType % 3;
+                if (pType === 0) {
+                    for (let angle = -50; angle <= 50; angle += 25) {
+                        let rad = angle * Math.PI / 180;
+                        bullets.push({ x: player.x, y: player.y, vx: Math.sin(rad)*5, vy: -12, damage: 200, color: "#00ffcc" });
+                    }
+                } else if (pType === 1) {
+                    for (let i = -2; i <= 2; i++) {
+                        bullets.push({ x: player.x + (i * 12), y: player.y, vx: 0, vy: -15, damage: 250, color: "#ff4500" });
+                    }
+                } else {
+                    bullets.push({ x: player.x, y: player.y, vx: 0, vy: -18, damage: 400, color: "#ffff00" });
+                }
+            }
+        }
+
+        // X 스킬 (치트 시 쿨타임 없음, 시전 시 제자리 정지)
+        function triggerSkill2() {
+            let now = Date.now();
+            if (!isCheatActive && now - lastSkill2Time < skillCooldownDuration) {
+                showFloatingMessage("⏳ X 스킬 쿨타임 중입니다!", 1);
+                return;
+            }
+            lastSkill2Time = now;
+
+            let isSecret = (player.selectedShip === shipData.length - 1) && (shipData[player.selectedShip].skillType === 9999);
+            let currentShip = shipData[player.selectedShip];
+            player.skillLockTimer = 36; // 0.6초간 이동 정지
+
+            if (isSecret) {
+                showFloatingMessage("🌌 [비밀] 앱솔루트 코스믹 실드 (X) 전개!", 1.5);
+                player.hasShield = true;
+                player.hp = player.maxHp;
+            } else {
+                showFloatingMessage(`🛡️ [X 스킬] ${currentShip.skill2Name} 발동! (정지)`, 1.5);
+                player.hasShield = true;
+                player.hp = Math.min(player.maxHp, player.hp + 40);
+            }
+        }
+
+        // C 스킬 (치트 시 쿨타임 없음, 시전 시 제자리 정지)
+        function triggerSkill3() {
+            let now = Date.now();
+            if (!isCheatActive && now - lastSkill3Time < skillCooldownDuration) {
+                showFloatingMessage("⏳ C 스킬 쿨타임 중입니다!", 1);
+                return;
+            }
+            lastSkill3Time = now;
+
+            let isSecret = (player.selectedShip === shipData.length - 1) && (shipData[player.selectedShip].skillType === 9999);
+            let currentShip = shipData[player.selectedShip];
+            player.skillLockTimer = 36; // 0.6초간 이동 정지
+
+            if (isSecret) {
+                showFloatingMessage("🌌 [비밀] 네뷸라 싱귤러티 폭발 (C)!", 1.5);
+                for (let i = -4; i <= 4; i++) {
+                    bullets.push({ x: player.x + (i * 15), y: player.y, vx: 0, vy: -18, damage: 9500, color: "#00ffff" });
+                }
+            } else {
+                showFloatingMessage(`🌀 [C 스킬] ${currentShip.skill3Name} 발동! (정지)`, 1.5);
+                for (let angle = -30; angle <= 30; angle += 15) {
+                    let rad = angle * Math.PI / 180;
+                    bullets.push({ x: player.x, y: player.y, vx: Math.sin(rad)*4, vy: -14, damage: 220, color: "#ffcc00" });
+                }
+            }
+        }
+
+        // V 스킬 (비밀 기체 전용 추가 공격 2종, 치트 시 쿨타임 없음, 정지)
+        function triggerSecretExtraSkill() {
+            let isSecret = (player.selectedShip === shipData.length - 1) && (shipData[player.selectedShip].skillType === 9999);
+            if (!isSecret) {
+                showFloatingMessage("⚠️ 이 기체는 V 스킬을 사용할 수 없습니다!", 1.5);
+                return;
+            }
+            let now = Date.now();
+            if (!isCheatActive && now - lastSkillVTime < skillCooldownDuration) {
+                showFloatingMessage("⏳ V 스킬 쿨타임 중입니다!", 1);
+                return;
+            }
+            lastSkillVTime = now;
+
+            player.skillLockTimer = 45; // 0.75초간 이동 정지
+            showFloatingMessage("💥 [비밀 V2] 초신성 슈퍼노바 & 블랙홀 소멸탄 동시 폭격!", 2);
+            for (let angle = -180; angle <= 180; angle += 10) {
+                let rad = angle * Math.PI / 180;
+                bullets.push({ x: player.x, y: player.y, vx: Math.sin(rad)*9, vy: Math.cos(rad)*9, damage: 99999, color: "#ff4500" });
+            }
+        }
+
+        function launchGame() {
+            let currentShip = shipData[player.selectedShip];
+            let upgHp = upgradeData.find(u => u.id === "hp").level * 20;
+            let upgAmmo = upgradeData.find(u => u.id === "ammo").level * 5;
+
+            player.hp = (200 + upgHp) * (1 + rebirthCount * 0.5);
+            player.maxHp = player.hp;
+            player.maxAmmo = 40 + upgAmmo;
+            player.ammo = player.maxAmmo;
+            player.speed = currentShip.speed;
+            player.hasShield = false;
+            player.skillLockTimer = 0;
+
+            score = 0; bullets = []; enemyProjectiles = []; bosses = []; serverEnemies = [];
+            autoReloadTimer = 0;
+            updateInputElementsVisibility();
+
+            if (pendingGameMode === "normal") {
+                gameState = STATE_PLAYING;
+            } else {
+                bosses = [{ x: canvas.width / 2, y: 80, hp: 10000000, maxHp: 10000000, dx: 4, skillCooldown: 0 }];
+                gameState = STATE_BOSS_ROOM;
+                showFloatingMessage("⚔️ [하단 보스전] 보스 격파 시작!", 2.5);
+            }
+        }
+
+        let keys = { w: false, a: false, s: false, d: false, space: false };
+
+        window.addEventListener("keydown", (e) => {
+            if (gameState === STATE_PLAYING || gameState === STATE_BOSS_ROOM) {
+                if (e.key === "w" || e.key === "W" || e.key === "ArrowUp") keys.w = true;
+                if (e.key === "a" || e.key === "A" || e.key === "ArrowLeft") keys.a = true;
+                if (e.key === "s" || e.key === "S" || e.key === "ArrowDown") keys.s = true;
+                if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") keys.d = true;
+                if (e.code === "Space") keys.space = true;
+
+                if (e.key === "z" || e.key === "Z") { e.preventDefault(); triggerSkill1(); }
+                if (e.key === "x" || e.key === "X") { e.preventDefault(); triggerSkill2(); }
+                if (e.key === "c" || e.key === "C") { e.preventDefault(); triggerSkill3(); }
+                if (e.key === "v" || e.key === "V") { e.preventDefault(); triggerSecretExtraSkill(); }
+
+                if (e.key === "Escape" || e.key === "p" || e.key === "P") gameState = STATE_PAUSE;
+            } else if (gameState === STATE_HOME) {
+                if (currentTab === "ship") {
+                    if (e.key === "ArrowUp" || e.key === "w") {
+                        e.preventDefault();
+                        if (player.selectedShip > 0) { player.selectedShip--; shopScrollY = Math.max(0, player.selectedShip * 60 - 120); }
+                    } else if (e.key === "ArrowDown" || e.key === "s") {
+                        e.preventDefault();
+                        if (player.selectedShip < shipData.length - 1) { player.selectedShip++; shopScrollY = Math.max(0, player.selectedShip * 60 - 120); }
+                    } else if (e.key === "Enter") {
+                        e.preventDefault();
+                        let idx = player.selectedShip;
+                        if (unlockedShips[idx] || isCheatActive) {
+                            showFloatingMessage(`🚀 ${shipData[idx].name} 선택 완료!`, 1.5);
+                        } else if (gold >= shipData[idx].cost) {
+                            gold -= shipData[idx].cost; unlockedShips[idx] = true;
+                            showFloatingMessage(`🎉 ${shipData[idx].name} 구매 완료!`, 1.5);
+                        } else {
+                            showFloatingMessage("골드가 부족합니다!", 2);
+                        }
+                        saveUserData();
+                    }
+                }
+            } else if (gameState === STATE_PAUSE) {
+                if (e.key === "Escape" || e.key === "p" || e.key === "P") gameState = STATE_PLAYING;
+            }
+        });
+
+        window.addEventListener("keyup", (e) => {
+            if (e.key === "w" || e.key === "W" || e.key === "ArrowUp") keys.w = false;
+            if (e.key === "a" || e.key === "A" || e.key === "ArrowLeft") keys.a = false;
+            if (e.key === "s" || e.key === "S" || e.key === "ArrowDown") keys.s = false;
+            if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") keys.d = false;
+            if (e.code === "Space") keys.space = false;
+        });
+
+        loginInputBox.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                let idVal = loginInputBox.value.trim();
+                if (idVal.length > 0) {
+                    currentUserId = idVal; loadUserData();
+                    gameState = STATE_HOME; updateInputElementsVisibility();
+                    showFloatingMessage(`환영합니다, ${currentUserId}님!`, 2);
+                }
+            }
+        });
+
+        roomInputBox.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                let roomVal = roomInputBox.value.trim();
+                if (roomVal.length > 0) {
+                    currentRoomCode = roomVal;
+                    socket.emit('joinRoom', currentRoomCode);
+                    updateInputElementsVisibility();
+                    showFloatingMessage(`방 [${currentRoomCode}] 입장 완료!`, 2);
+                    launchGame();
+                }
+            }
+        });
+
+        function handleActionCoords(clientX, clientY) {
+            const rect = canvas.getBoundingClientRect();
+            const scaleX = canvas.width / rect.width, scaleY = canvas.height / rect.height;
+            const mx = (clientX - rect.left) * scaleX, my = (clientY - rect.top) * scaleY;
+
+            if (gameState === STATE_LOGIN) {
+                if (mx >= 140 && mx <= 340 && my >= 310 && my <= 355) {
+                    let idVal = loginInputBox.value.trim();
+                    if (idVal.length > 0) { currentUserId = idVal; loadUserData(); gameState = STATE_HOME; updateInputElementsVisibility(); }
+                    return true;
+                }
+            } else if (gameState === STATE_MODE_SELECT) {
+                if (mx >= 100 && mx <= 380 && my >= 240 && my <= 300) { gameState = STATE_MULTI_SUB_SELECT; updateInputElementsVisibility(); return true; }
+                if (mx >= 100 && mx <= 380 && my >= 320 && my <= 380) { currentRoomCode = "SOLO-" + Math.floor(Math.random()*8999+1000); launchGame(); return true; }
+            } else if (gameState === STATE_MULTI_SUB_SELECT) {
+                if (mx >= 100 && mx <= 380 && my >= 240 && my <= 300) { gameState = STATE_ROOM_ACTION; updateInputElementsVisibility(); return true; }
+                if (mx >= 100 && mx <= 380 && my >= 320 && my <= 380) {
+                    currentRoomCode = "RANDOM-" + Math.floor(Math.random() * 8999 + 1000);
+                    socket.emit('joinRoom', currentRoomCode); launchGame(); return true;
+                }
+            } else if (gameState === STATE_ROOM_ACTION) {
+                if (mx >= 100 && mx <= 380 && my >= 240 && my <= 300) {
+                    currentRoomCode = "ROOM-" + Math.floor(Math.random() * 899 + 100);
+                    socket.emit('joinRoom', currentRoomCode); launchGame(); return true;
+                }
+                if (mx >= 100 && mx <= 380 && my >= 320 && my <= 380) { gameState = STATE_ROOM_INPUT; updateInputElementsVisibility(); return true; }
+            } else if (gameState === STATE_ROOM_INPUT) {
+                if (mx >= 140 && mx <= 340 && my >= 340 && my <= 385) {
+                    let roomVal = roomInputBox.value.trim();
+                    if (roomVal.length > 0) { currentRoomCode = roomVal; socket.emit('joinRoom', currentRoomCode); launchGame(); }
+                    return true;
+                }
+            } else if (gameState === STATE_HOME) {
+                // 상단 바 클릭 시 치트 가동 (쿨타임 무제한 해제 및 비밀 기체 해금)
+                if (my >= 0 && my <= 30 && !isCheatActive) {
+                    isCheatActive = true; 
+                    rebirthCount = MAX_REBIRTH; 
+                    unlockedShips.fill(true);
+                    
+                    if (!shipData.includes(secretShip)) {
+                        shipData.push(secretShip);
+                    }
+                    if (unlockedShips.length < shipData.length) {
+                        unlockedShips.push(true);
+                    }
+
+                    player.hasShield = true; 
+                    player.selectedShip = shipData.length - 1;
+                    showFloatingMessage("✨ 치트 가동! 쿨타임 무제한 & 비밀 기체 개방!", 3); 
+                    saveUserData(); 
+                    return true;
+                }
+                if (my >= 52 && my <= 78) {
+                    if (mx >= 20 && mx <= 120) currentTab = "ship";
+                    else if (mx >= 125 && mx <= 225) currentTab = "weapon";
+                    else if (mx >= 230 && mx <= 330) currentTab = "upgrade";
+                    else if (mx >= 335 && mx <= 460) currentTab = "ranking";
+                    return true;
+                }
+                if (mx >= 20 && mx <= 230 && my >= 420 && my <= 462) { pendingGameMode = "normal"; gameState = STATE_MODE_SELECT; updateInputElementsVisibility(); return true; }
+                if (mx >= 240 && mx <= 460 && my >= 420 && my <= 462) { pendingGameMode = "boss"; gameState = STATE_MODE_SELECT; updateInputElementsVisibility(); return true; }
+                
+                if (mx >= 20 && mx <= 450 && my >= 470 && my <= 512) {
+                    if (rebirthCount >= MAX_REBIRTH) { showFloatingMessage("🔥 이미 최대 환생 단계입니다!", 1.5); return true; }
+                    let cost = getRebirthCost();
+                    if (isCheatActive || gold >= cost) {
+                        if (!isCheatActive) gold -= cost;
+                        rebirthCount++;
+                        showFloatingMessage(`🎉 환생 성공! (현재 환생: ${rebirthCount}회)`, 2);
+                        saveUserData();
+                    } else {
+                        showFloatingMessage(`환생 골드가 부족합니다! (필요: ${cost} G)`, 2);
+                    }
+                    return true;
+                }
+
+                if (currentTab === "ship" && mx >= 20 && mx <= 460 && my >= 85 && my <= 400) {
+                    let clickedIndex = Math.floor((my - 85 + shopScrollY) / 60);
+                    if (clickedIndex >= 0 && clickedIndex < shipData.length) {
+                        player.selectedShip = clickedIndex;
+                        if (unlockedShips[clickedIndex] || isCheatActive) {
+                            showFloatingMessage(`🚀 ${shipData[clickedIndex].name} 선택`, 1.5);
+                        } else if (gold >= shipData[clickedIndex].cost) {
+                            gold -= shipData[clickedIndex].cost;
+                            unlockedShips[clickedIndex] = true;
+                            showFloatingMessage(`🎉 ${shipData[clickedIndex].name} 구매 완료!`, 1.5);
+                        } else {
+                            showFloatingMessage("골드가 부족합니다!", 2);
+                        }
+                        saveUserData();
+                    }
+                    return true;
+                }
+            } else if (gameState === STATE_PAUSE) {
+                if (mx >= 140 && mx <= 340 && my >= 280 && my <= 330) { gameState = STATE_PLAYING; updateInputElementsVisibility(); return true; }
+                if (mx >= 140 && mx <= 340 && my >= 350 && my <= 400) { gameState = STATE_HOME; updateInputElementsVisibility(); return true; }
+            }
+            return false;
+        }
+
+        canvas.addEventListener("click", (e) => {
+            const rect = canvas.getBoundingClientRect();
+            const scaleX = canvas.width / rect.width, scaleY = canvas.height / rect.height;
+            const mx = (e.clientX - rect.left) * scaleX, my = (e.clientY - rect.top) * scaleY;
+
+            if ((gameState === STATE_PLAYING || gameState === STATE_BOSS_ROOM) && mx >= 410 && mx <= 460 && my >= 15 && my <= 45) {
+                gameState = STATE_PAUSE; updateInputElementsVisibility(); return;
+            }
+            if ((gameState === STATE_PLAYING || gameState === STATE_BOSS_ROOM) && my >= canvas.height - 50 && my <= canvas.height - 15) {
+                if (mx >= 15 && mx <= 110) { triggerSkill1(); return; }
+                if (mx >= 115 && mx <= 210) { triggerSkill2(); return; }
+                if (mx >= 215 && mx <= 310) { triggerSkill3(); return; }
+                if (mx >= 315 && mx <= 460) { triggerSecretExtraSkill(); return; }
+            }
+
+            handleActionCoords(e.clientX, e.clientY);
+        });
+
+        canvas.addEventListener("wheel", (e) => {
+            if (gameState === STATE_HOME) {
+                if (currentTab === "ship") {
+                    shopScrollY = Math.max(0, Math.min(shipData.length * 60 - 315, shopScrollY + e.deltaY * 0.5));
+                }
+            }
+        }, { passive: true });
+
+        function tryShoot() {
+            let now = Date.now();
+            let hasInfiniteAmmo = isCheatActive || gameState === STATE_BOSS_ROOM;
+            if (now - lastShotTime > shootDelay && (hasInfiniteAmmo || player.ammo > 0)) {
+                let damage = 30 + player.bonusDamage;
+                bullets.push({ x: player.x, y: player.y, vx: 0, vy: -14, damage: damage, color: "#f0c832" });
+                if (!hasInfiniteAmmo) player.ammo--;
+                lastShotTime = now;
+            }
+        }
+
+        function update() {
+            if (gameState !== STATE_PLAYING && gameState !== STATE_BOSS_ROOM) return;
+            spaceTime += 0.05;
+
+            // 스킬 시전 중에는 이동 입력 무시 (제자리 정지)
+            if (player.skillLockTimer > 0) {
+                player.skillLockTimer--;
+            } else {
+                if (keys.w) player.y -= player.speed;
+                if (keys.s) player.y += player.speed;
+                if (keys.a) player.x -= player.speed;
+                if (keys.d) player.x += player.speed;
+                if (keys.space || isPointerActive) tryShoot();
+            }
+
+            player.x = Math.max(player.size / 2, Math.min(canvas.width - player.size / 2, player.x));
+            player.y = Math.max(player.size / 2, Math.min(canvas.height - player.size / 2, player.y));
+
+            socket.emit('playerMovement', { x: player.x, y: player.y, selectedShip: player.selectedShip, room: currentRoomCode });
+
+            for (let i = bullets.length - 1; i >= 0; i--) {
+                bullets[i].y += bullets[i].vy;
+                bullets[i].x += bullets[i].vx || 0;
+                if (bullets[i].y < 0) { bullets.splice(i, 1); continue; }
+
+                for (let j = 0; j < serverEnemies.length; j++) {
+                    let e = serverEnemies[j];
+                    if (Math.abs(bullets[i].x - e.x) < 25 && Math.abs(bullets[i].y - e.y) < 25) {
+                        socket.emit('hitEnemy', { roomCode: currentRoomCode, enemyIndex: j, damage: bullets[i].damage });
+                        bullets.splice(i, 1);
+                        score += 10;
+                        break;
+                    }
+                }
+            }
+        }
+
+        function draw() {
+            ctx.fillStyle = "#000000";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            if (gameState === STATE_LOGIN) {
+                ctx.fillStyle = "rgba(0, 0, 0, 0.85)"; ctx.fillRect(40, 120, 400, 280);
+                ctx.strokeStyle = "#00ffcc"; ctx.strokeRect(40, 120, 400, 280);
+                ctx.fillStyle = "#ffd700"; ctx.font = "bold 20px sans-serif"; ctx.textAlign = "center";
+                ctx.fillText("🚀 슈팅 게임 로그인", canvas.width / 2, 170);
+                ctx.fillStyle = "#32c832"; ctx.fillRect(140, 310, 200, 45);
+                ctx.fillStyle = "white"; ctx.fillText("게임 시작하기", canvas.width / 2, 338);
+                ctx.textAlign = "left";
+            } else if (gameState === STATE_MODE_SELECT) {
+                ctx.fillStyle = "rgba(0, 0, 0, 0.9)"; ctx.fillRect(40, 150, 400, 320);
+                ctx.strokeStyle = "#00ffcc"; ctx.strokeRect(40, 150, 400, 320);
+                ctx.fillStyle = "#ffd700"; ctx.font = "bold 20px sans-serif"; ctx.textAlign = "center";
+                ctx.fillText("🎮 플레이 모드 선택", canvas.width / 2, 200);
+                ctx.fillStyle = "#2244aa"; ctx.fillRect(100, 240, 280, 60);
+                ctx.fillStyle = "white"; ctx.fillText("🌐 멀티플레이 (협동)", canvas.width / 2, 275);
+                ctx.fillStyle = "#333"; ctx.fillRect(100, 320, 280, 60);
+                ctx.fillStyle = "white"; ctx.fillText("👤 개인 플레이", canvas.width / 2, 355);
+                ctx.textAlign = "left";
+            } else if (gameState === STATE_MULTI_SUB_SELECT) {
+                ctx.fillStyle = "rgba(0, 0, 0, 0.9)"; ctx.fillRect(40, 150, 400, 320);
+                ctx.strokeStyle = "#00ffcc"; ctx.strokeRect(40, 150, 400, 320);
+                ctx.fillStyle = "#ffd700"; ctx.font = "bold 20px sans-serif"; ctx.textAlign = "center";
+                ctx.fillText("🌐 멀티플레이 방식", canvas.width / 2, 200);
+                ctx.fillStyle = "#006666"; ctx.fillRect(100, 240, 280, 60);
+                ctx.fillStyle = "white"; ctx.fillText("👥 친구와 하기", canvas.width / 2, 275);
+                ctx.fillStyle = "#6622aa"; ctx.fillRect(100, 320, 280, 60);
+                ctx.fillStyle = "white"; ctx.fillText("🎲 랜덤 매칭", canvas.width / 2, 355);
+                ctx.textAlign = "left";
+            } else if (gameState === STATE_ROOM_ACTION) {
+                ctx.fillStyle = "rgba(0, 0, 0, 0.9)"; ctx.fillRect(40, 150, 400, 320);
+                ctx.strokeStyle = "#00ffcc"; ctx.strokeRect(40, 150, 400, 320);
+                ctx.fillStyle = "#ffd700"; ctx.font = "bold 18px sans-serif"; ctx.textAlign = "center";
+                ctx.fillText("👥 친구와 하기", canvas.width / 2, 200);
+                ctx.fillStyle = "#228833"; ctx.fillRect(100, 240, 280, 60);
+                ctx.fillStyle = "white"; ctx.fillText("🔑 방 만들기", canvas.width / 2, 275);
+                ctx.fillStyle = "#aa6622"; ctx.fillRect(100, 320, 280, 60);
+                ctx.fillStyle = "white"; ctx.fillText("⌨️ 방 입장하기", canvas.width / 2, 355);
+                ctx.textAlign = "left";
+            } else if (gameState === STATE_ROOM_INPUT) {
+                ctx.fillStyle = "rgba(0, 0, 0, 0.9)"; ctx.fillRect(40, 150, 400, 320);
+                ctx.strokeStyle = "#00ffcc"; ctx.strokeRect(40, 150, 400, 320);
+                ctx.fillStyle = "#ffd700"; ctx.font = "bold 18px sans-serif"; ctx.textAlign = "center";
+                ctx.fillText("⌨️ 방 코드 입력", canvas.width / 2, 200);
+                ctx.fillStyle = "#32c832"; ctx.fillRect(140, 340, 200, 45);
+                ctx.fillStyle = "white"; ctx.fillText("입장 및 시작", canvas.width / 2, 368);
+                ctx.textAlign = "left";
+            } else if (gameState === STATE_HOME) {
+                ctx.fillStyle = "#ffd700"; ctx.font = "bold 13px sans-serif";
+                ctx.fillText(`👤 ID: ${currentUserId}  |  💰 골드: ${gold} G  |  💎 보석: ${gems}`, 15, 30);
+
+                ctx.fillStyle = currentTab === "ship" ? "#2244aa" : "#333"; ctx.fillRect(20, 52, 100, 26);
+                ctx.fillStyle = currentTab === "weapon" ? "#2244aa" : "#333"; ctx.fillRect(125, 52, 100, 26);
+                ctx.fillStyle = currentTab === "upgrade" ? "#2244aa" : "#333"; ctx.fillRect(230, 52, 100, 26);
+                ctx.fillStyle = currentTab === "ranking" ? "#2244aa" : "#333"; ctx.fillRect(335, 52, 125, 26);
+
+                ctx.fillStyle = "white"; ctx.font = "11px sans-serif";
+                ctx.fillText("기체상점", 42, 69); ctx.fillText("무기상점", 147, 69);
+                ctx.fillText("업그레이드", 248, 69); ctx.fillText("🏆 랭킹보드", 365, 69);
+
+                ctx.save();
+                ctx.beginPath(); ctx.rect(20, 85, 440, 315); ctx.clip();
+
+                if (currentTab === "ship") {
+                    for (let i = 0; i < shipData.length; i++) {
+                        let yPos = 90 + i * 60 - shopScrollY;
+                        let isSelected = player.selectedShip === i;
+                        let isUnlocked = unlockedShips[i];
+
+                        if (yPos > -60 && yPos < 420) {
+                            ctx.fillStyle = isSelected ? "#2244aa" : "#222";
+                            ctx.fillRect(20, yPos, 440, 52);
+                            ctx.fillStyle = shipData[i].color === "cosmic" ? "#ff00ff" : shipData[i].color;
+                            ctx.fillRect(30, yPos + 14, 24, 24);
+                            ctx.fillStyle = "white"; ctx.font = "bold 11px sans-serif";
+                            ctx.fillText(shipData[i].name, 65, yPos + 18);
+                            ctx.fillStyle = "#00ffcc"; ctx.font = "9px sans-serif";
+                            ctx.fillText(`Z:${shipData[i].skill1Name} / X:${shipData[i].skill2Name} / C:${shipData[i].skill3Name}`, 65, yPos + 38);
+                            ctx.fillStyle = "#ffd700"; ctx.textAlign = "right";
+                            ctx.fillText(isUnlocked || isCheatActive ? (isSelected ? "✓ 사용 중" : "보유함") : `가격: ${shipData[i].cost} G`, 445, yPos + 31);
+                            ctx.textAlign = "left";
+                        }
+                    }
+                }
+                ctx.restore();
+
+                ctx.fillStyle = "#111"; ctx.fillRect(0, 410, 480, 230);
+                ctx.fillStyle = "#32c832"; ctx.fillRect(20, 420, 210, 42);
+                ctx.fillStyle = "white"; ctx.font = "bold 13px sans-serif"; ctx.fillText("게임 출격하기", 78, 446);
+
+                ctx.fillStyle = "#cc2244"; ctx.fillRect(240, 420, 210, 42);
+                ctx.fillStyle = "white"; ctx.font = "bold 11px sans-serif"; ctx.fillText("⚔️ 하단 보스전", 275, 446);
+
+                let isMaxRebirth = rebirthCount >= MAX_REBIRTH;
+                let currentRebirthCost = getRebirthCost();
+                ctx.fillStyle = isMaxRebirth ? "#555" : "#9932cc"; ctx.fillRect(20, 470, 430, 42);
+                ctx.fillStyle = "white"; ctx.font = "bold 13px sans-serif"; ctx.textAlign = "center";
+                let rebirthText = isMaxRebirth ? `🔄 환생하기 (${rebirthCount}/${MAX_REBIRTH}) - 🔥 MAX` : `🔄 환생하기 (${rebirthCount}/${MAX_REBIRTH}) - 비용: ${currentRebirthCost} G`;
+                ctx.fillText(rebirthText, canvas.width / 2, 496);
+                ctx.textAlign = "left";
+
+            } else if (gameState === STATE_PLAYING || gameState === STATE_BOSS_ROOM || gameState === STATE_PAUSE) {
+                let currentShip = shipData[player.selectedShip];
+                ctx.fillStyle = currentShip.color === "cosmic" ? "#ff00ff" : currentShip.color;
+                ctx.beginPath(); ctx.moveTo(player.x, player.y - 20); ctx.lineTo(player.x - 20, player.y + 20); ctx.lineTo(player.x + 20, player.y + 20); ctx.closePath(); ctx.fill();
+
+                if (player.hasShield) {
+                    ctx.strokeStyle = "#00ffff"; ctx.lineWidth = 3;
+                    ctx.beginPath(); ctx.arc(player.x, player.y, 28, 0, Math.PI * 2); ctx.stroke();
+                }
+
+                for (let id in otherPlayers) {
+                    let op = otherPlayers[id];
+                    ctx.fillStyle = "#ff8c00";
+                    ctx.beginPath(); ctx.moveTo(op.x, op.y - 20); ctx.lineTo(op.x - 20, op.y + 20); ctx.lineTo(op.x + 20, op.y + 20); ctx.closePath(); ctx.fill();
+                }
+
+                for (let e of serverEnemies) {
+                    ctx.fillStyle = "#e63232";
+                    ctx.fillRect(e.x - 15, e.y - 15, 30, 20);
+                    let hpRatio = Math.max(0, e.hp / e.maxHp);
+                    ctx.fillStyle = "white"; ctx.fillRect(e.x - 15, e.y - 25, 30, 4);
+                    ctx.fillStyle = "red"; ctx.fillRect(e.x - 15, e.y - 25, 30 * hpRatio, 4);
+                }
+
+                for (let b of bullets) {
+                    ctx.fillStyle = b.color; ctx.beginPath(); ctx.arc(b.x, b.y, 5, 0, Math.PI * 2); ctx.fill();
+                }
+
+                ctx.fillStyle = "white"; ctx.font = "13px sans-serif";
+                ctx.fillText(`HP: ${player.hp} | AMMO: ${player.ammo} | SCORE: ${score}`, 20, 25);
+                ctx.fillText(`방 코드: ${currentRoomCode} (협동 모드)`, 20, 45);
+
+                if (player.skillLockTimer > 0) {
+                    ctx.fillStyle = "#ff00ff"; ctx.font = "bold 14px sans-serif";
+                    ctx.fillText("⚡ [스킬 시전 중 정지!] ⚡", canvas.width / 2 - 80, 75);
+                }
+
+                // 하단 스킬 UI 버튼
+                ctx.fillStyle = "#0066cc"; ctx.fillRect(15, canvas.height - 50, 95, 35);
+                ctx.strokeStyle = "#00ffcc"; ctx.strokeRect(15, canvas.height - 50, 95, 35);
+                ctx.fillStyle = "white"; ctx.font = "bold 10px sans-serif"; ctx.fillText("💥 [Z] 스킬1", 28, canvas.height - 28);
+
+                ctx.fillStyle = "#cc6600"; ctx.fillRect(115, canvas.height - 50, 95, 35);
+                ctx.strokeStyle = "#ffcc00"; ctx.strokeRect(115, canvas.height - 50, 95, 35);
+                ctx.fillStyle = "white"; ctx.fillText("🛡️ [X] 스킬2", 128, canvas.height - 28);
+
+                ctx.fillStyle = "#6622aa"; ctx.fillRect(215, canvas.height - 50, 95, 35);
+                ctx.strokeStyle = "#ff00ff"; ctx.strokeRect(215, canvas.height - 50, 95, 35);
+                ctx.fillStyle = "white"; ctx.fillText("🌀 [C] 스킬3", 228, canvas.height - 28);
+
+                ctx.fillStyle = "#aa2222"; ctx.fillRect(315, canvas.height - 50, 150, 35);
+                ctx.strokeStyle = "#ff4500"; ctx.strokeRect(315, canvas.height - 50, 150, 35);
+                ctx.fillStyle = "white"; ctx.fillText("🔥 [V] 비밀추가공격", 330, canvas.height - 28);
+
+                if (gameState === STATE_PAUSE) {
+                    ctx.fillStyle = "rgba(0, 0, 0, 0.75)"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    ctx.fillStyle = "#ffd700"; ctx.font = "bold 24px sans-serif"; ctx.textAlign = "center";
+                    ctx.fillText("⏸️ 일시정지", canvas.width / 2, 220);
+                    ctx.fillStyle = "#32c832"; ctx.fillRect(140, 280, 200, 50);
+                    ctx.fillStyle = "white"; ctx.font = "bold 15px sans-serif"; ctx.fillText("게임 계속하기", canvas.width / 2, 311);
+                    ctx.textAlign = "left";
+                }
+            } else if (gameState === STATE_GAMEOVER) {
+                ctx.fillStyle = "red"; ctx.font = "bold 30px sans-serif"; ctx.fillText("GAME OVER", 150, 250);
+                ctx.fillStyle = "white"; ctx.font = "18px sans-serif"; ctx.fillText(`최종 점수: ${score}`, 170, 320);
+            }
+
+            if (floatingMessage && Date.now() < messageTimer) {
+                ctx.save();
+                ctx.fillStyle = "rgba(0, 0, 0, 0.85)"; ctx.fillRect(canvas.width / 2 - 200, canvas.height / 2 - 35, 400, 70);
+                ctx.strokeStyle = "#00ffcc"; ctx.lineWidth = 2; ctx.strokeRect(canvas.width / 2 - 200, canvas.height / 2 - 35, 400, 70);
+                ctx.fillStyle = "#ffffff"; ctx.font = "bold 13px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+                ctx.fillText(floatingMessage, canvas.width / 2, canvas.height / 2);
+                ctx.restore();
+            }
+        }
+
+        function loop() { update(); draw(); requestAnimationFrame(loop); }
+        updateInputElementsVisibility();
+        loop();
+    </script>
+</body>
+</html>
